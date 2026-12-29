@@ -1,12 +1,16 @@
 //! JamShot — швидкий скріншотер для COSMIC у стилі Lightshot.
 
 mod gfx;
+mod output;
 mod scene;
 mod theme;
 
-use scene::{Action, Cursor, Icons, Scene, Screen, Tool};
-use std::io::Write;
-use std::time::Duration;
+use output::fail;
+use resvg::tiny_skia::{Pixmap, PixmapMut};
+use scene::{Action, Cursor, Icons, Painted, Scene, Screen, Tool};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener};
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData},
@@ -31,7 +35,10 @@ use smithay_client_toolkit::{
         wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
         WaylandSurface,
     },
-    shm::{slot::SlotPool, Shm, ShmHandler},
+    shm::{
+        slot::{Buffer, SlotPool},
+        Shm, ShmHandler,
+    },
 };
 use wayland_client::{
     globals::registry_queue_init,
@@ -56,18 +63,37 @@ use wayland_protocols::{
     },
 };
 
-// evdev-коди клавіш (не залежать від розкладки)
-const KEY_C: u32 = 46;
-const KEY_S: u32 = 31;
-const KEY_Z: u32 = 44;
-const KEY_V: u32 = 47;
-const KEY_P: u32 = 25;
-const KEY_L: u32 = 38;
-const KEY_A: u32 = 30;
-const KEY_R: u32 = 19;
-const KEY_M: u32 = 50;
-const KEY_T: u32 = 20;
-const KEY_B: u32 = 48;
+/// Скільки чекати на знімок монітора: сплячий екран не має блокувати решту.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Скільки ще чекати на решту моніторів, коли перший уже знято.
+const STRAGGLER_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Літера гарячої клавіші. Латинські розкладки (QWERTZ, AZERTY, Dvorak) працюють за написом на клавіші,
+/// решта (кирилиця тощо) — за фізичним місцем літери на QWERTY.
+fn shortcut(sym: Keysym, raw: u32) -> Option<char> {
+    if let Some(c) = sym.key_char().filter(char::is_ascii_alphabetic) {
+        return Some(c.to_ascii_lowercase());
+    }
+    if sym.key_char().is_some_and(|c| c.is_ascii()) {
+        return None;
+    }
+    // evdev-коди
+    Some(match raw {
+        46 => 'c',
+        31 => 's',
+        44 => 'z',
+        21 => 'y',
+        47 => 'v',
+        25 => 'p',
+        38 => 'l',
+        30 => 'a',
+        19 => 'r',
+        50 => 'm',
+        20 => 't',
+        48 => 'b',
+        _ => return None,
+    })
+}
 
 #[derive(Default)]
 struct Cap {
@@ -75,6 +101,7 @@ struct Cap {
     h: u32,
     formats: Vec<wl_shm::Format>,
     format: Option<wl_shm::Format>,
+    transform: Option<wl_output::Transform>,
     done: bool,
     ready: bool,
     failed: bool,
@@ -85,7 +112,11 @@ struct Out {
     layer: LayerSurface,
     viewport: WpViewport,
     configured: bool,
-    frame: resvg::tiny_skia::Pixmap,
+    icons: Icons,
+    /// Буфери разом з описом того, що в кожному намальовано.
+    bufs: Vec<(Buffer, Painted)>,
+    /// Що зараз на екрані; `None` — ще нічого.
+    shown: Option<Painted>,
     frame_pending: bool,
     dirty: bool,
 }
@@ -100,19 +131,20 @@ struct App {
     outs: Vec<Out>,
     scene: Scene,
     theme: theme::Theme,
-    icons: Option<Icons>,
-    fonts: gfx::Fonts,
+    fonts: Option<gfx::Fonts>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     cursor_mgr: Option<CursorShapeManager>,
     cursor_dev: Option<WpCursorShapeDeviceV1>,
     enter_serial: u32,
+    pointer_at: Option<(usize, scene::P)>,
     cur_shape: Option<CShape>,
     mods: Modifiers,
     action: Action,
     exit: bool,
+    timing: bool,
     hover_gen: u64,
-    loop_handle: Option<LoopHandle<'static, App>>,
+    loop_handle: LoopHandle<'static, App>,
     qh: QueueHandle<App>,
 }
 
@@ -160,6 +192,7 @@ impl Dispatch2<ExtImageCopyCaptureFrameV1, App> for FrameData {
         use ext_image_copy_capture_frame_v1::Event as E;
         let c = &mut app.caps[self.0];
         match ev {
+            E::Transform { transform: WEnum::Value(t) } => c.transform = Some(t),
             E::Ready => c.ready = true,
             E::Failed { .. } => c.failed = true,
             _ => {}
@@ -167,44 +200,133 @@ impl Dispatch2<ExtImageCopyCaptureFrameV1, App> for FrameData {
     }
 }
 
-fn to_pixmap(bytes: &[u8], w: u32, h: u32, f: wl_shm::Format) -> resvg::tiny_skia::Pixmap {
-    let mut pm = resvg::tiny_skia::Pixmap::new(w, h).unwrap();
+/// Переводить знятий буфер у RGBA й повертає його так, як картинку видно на моніторі.
+fn to_pixmap(bytes: &[u8], w: u32, h: u32, f: wl_shm::Format, t: wl_output::Transform) -> Pixmap {
+    use wl_output::Transform as T;
+    let turned = matches!(t, T::_90 | T::_270 | T::Flipped90 | T::Flipped270);
+    let (pw, ph) = if turned { (h, w) } else { (w, h) };
+    let mut pm = Pixmap::new(pw, ph).unwrap();
     let bgr = matches!(f, wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888);
-    for (d, s) in pm.data_mut().chunks_exact_mut(4).zip(bytes.chunks_exact(4)) {
+    let put = |d: &mut [u8], s: &[u8]| {
         if bgr {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
+            d.copy_from_slice(&[s[2], s[1], s[0], 255]);
         } else {
-            d[0] = s[0];
-            d[1] = s[1];
-            d[2] = s[2];
+            d.copy_from_slice(&[s[0], s[1], s[2], 255]);
         }
-        d[3] = 255;
-    }
+    };
+    let row = pw as usize * 4;
+    let (bw, bh) = (w as usize, h as usize);
+    gfx::par_rows(pm.data_mut(), row, |y0, rows| {
+        for (dy, out) in rows.chunks_exact_mut(row).enumerate() {
+            let y = y0 + dy;
+            if t == T::Normal {
+                for (d, s) in out.chunks_exact_mut(4).zip(bytes[y * bw * 4..].chunks_exact(4)) {
+                    put(d, s);
+                }
+                continue;
+            }
+            for (x, d) in out.chunks_exact_mut(4).enumerate() {
+                let (bx, by) = match t {
+                    T::_90 => (y, bh - 1 - x),
+                    T::_180 => (bw - 1 - x, bh - 1 - y),
+                    T::_270 => (bw - 1 - y, x),
+                    T::Flipped => (bw - 1 - x, y),
+                    T::Flipped90 => (y, x),
+                    T::Flipped180 => (x, bh - 1 - y),
+                    T::Flipped270 => (bw - 1 - y, bh - 1 - x),
+                    _ => (x, y),
+                };
+                put(d, &bytes[(by * bw + bx) * 4..][..4]);
+            }
+        }
+    });
     pm
+}
+
+/// Тримає абстрактний сокет, поки відкрито оверлей; `None` — JamShot уже працює в цьому сеансі.
+/// Ядро звільняє його само, навіть якщо процес аварійно завершився.
+fn single_instance() -> Option<UnixListener> {
+    let var = |k| std::env::var(k).unwrap_or_default();
+    let name = format!("jamshot:{}:{}", var("XDG_RUNTIME_DIR"), var("WAYLAND_DISPLAY"));
+    UnixListener::bind_addr(&SocketAddr::from_abstract_name(name).ok()?).ok()
+}
+
+const HELP: &str = "\
+Usage: jamshot [OPTION]
+
+Freeze the screen, select a region, annotate it, then copy or save.
+
+  -h, --help                          Show this help
+  -V, --version                       Show the version
+      --test-render <in.png> <dir>    Render a sample scene without a display
+
+Environment:
+  JAMSHOT_LANG=en|uk    Interface language
+  JAMSHOT_TIMING=1      Print startup and frame timings
+";
+
+/// Крутить цикл подій, доки не справдиться `ready` або не мине час.
+fn wait(ev: &mut EventLoop<'static, App>, app: &mut App, limit: Duration, ready: impl Fn(&App) -> bool) {
+    let end = Instant::now() + limit;
+    while !ready(app) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        dispatch(ev, app, left);
+    }
+}
+
+fn dispatch(ev: &mut EventLoop<'static, App>, app: &mut App, limit: Duration) {
+    if let Err(e) = ev.dispatch(limit, app) {
+        eprintln!("jamshot: {e}");
+        fail("з'єднання з композитором розірвано", "the connection to the compositor was lost");
+    }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() >= 4 && args[1] == "--test-render" {
-        return test_render(&args[2], &args[3]);
+    match args.iter().skip(1).map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => {}
+        ["-h" | "--help"] => return print!("{HELP}"),
+        ["-V" | "--version"] => return println!("jamshot {}", env!("CARGO_PKG_VERSION")),
+        ["--test-render", input, dir] => return test_render(input, dir),
+        _ => {
+            eprint!("{HELP}");
+            std::process::exit(2);
+        }
     }
-    let t0 = std::time::Instant::now();
+    let t0 = Instant::now();
     let timing = std::env::var("JAMSHOT_TIMING").is_ok();
 
-    let conn = Connection::connect_to_env().expect("немає Wayland-з'єднання");
-    let (globals, mut queue) = registry_queue_init::<App>(&conn).unwrap();
+    let conn = Connection::connect_to_env()
+        .unwrap_or_else(|_| fail("немає з'єднання з Wayland", "could not connect to a Wayland compositor"));
+    let Some(instance) = single_instance() else {
+        return eprintln!("jamshot: {}", output::tr("вже запущено", "already running"));
+    };
+    // шрифти шукає окремий процес fc-match, тож робимо це, поки композитор знімає екран
+    let fonts = std::thread::spawn(gfx::Fonts::load);
+    let (globals, mut queue) = registry_queue_init::<App>(&conn)
+        .unwrap_or_else(|_| fail("композитор не відповідає", "the compositor is not responding"));
     let qh = queue.handle();
+    let unsupported = |what: &str| -> ! {
+        eprintln!("jamshot: missing protocol: {what}");
+        fail(
+            "цей композитор не підтримується: бракує потрібних протоколів Wayland",
+            "this compositor is not supported: it lacks the required Wayland protocols",
+        )
+    };
 
-    let compositor = CompositorState::bind(&globals, &qh).expect("wl_compositor");
-    let layer_shell = LayerShell::bind(&globals, &qh).expect("layer shell недоступний");
-    let shm = Shm::bind(&globals, &qh).expect("wl_shm");
-    let viewporter: WpViewporter = globals.bind(&qh, 1..=1, Noop).expect("wp_viewporter");
+    let compositor = CompositorState::bind(&globals, &qh).unwrap_or_else(|_| unsupported("wl_compositor"));
+    let layer_shell = LayerShell::bind(&globals, &qh).unwrap_or_else(|_| unsupported("zwlr_layer_shell_v1"));
+    let shm = Shm::bind(&globals, &qh).unwrap_or_else(|_| unsupported("wl_shm"));
+    let viewporter: WpViewporter = globals.bind(&qh, 1..=1, Noop).unwrap_or_else(|_| unsupported("wp_viewporter"));
     let src_mgr: ExtOutputImageCaptureSourceManagerV1 =
-        globals.bind(&qh, 1..=1, Noop).expect("ext_output_image_capture_source_manager_v1");
-    let copy_mgr: ExtImageCopyCaptureManagerV1 = globals.bind(&qh, 1..=1, Noop).expect("ext_image_copy_capture_manager_v1");
+        globals.bind(&qh, 1..=1, Noop).unwrap_or_else(|_| unsupported("ext_output_image_capture_source_manager_v1"));
+    let copy_mgr: ExtImageCopyCaptureManagerV1 =
+        globals.bind(&qh, 1..=1, Noop).unwrap_or_else(|_| unsupported("ext_image_copy_capture_manager_v1"));
     let cursor_mgr = CursorShapeManager::bind(&globals, &qh).ok();
+    let mut event_loop: EventLoop<App> = EventLoop::try_new().expect("event loop");
 
     let mut app = App {
         registry_state: RegistryState::new(&globals),
@@ -216,22 +338,26 @@ fn main() {
         outs: vec![],
         scene: Scene::new(),
         theme: theme::Theme::load(),
-        icons: None,
-        fonts: gfx::Fonts::load(),
+        fonts: None,
         keyboard: None,
         pointer: None,
         cursor_mgr,
         cursor_dev: None,
         enter_serial: 0,
+        pointer_at: None,
         cur_shape: None,
         mods: Modifiers::default(),
         action: Action::None,
         exit: false,
+        timing: false,
         hover_gen: 0,
-        loop_handle: None,
+        loop_handle: event_loop.handle(),
         qh: qh.clone(),
     };
-    queue.roundtrip(&mut app).unwrap();
+    if queue.roundtrip(&mut app).is_err() {
+        fail("композитор не відповідає", "the compositor is not responding");
+    }
+    WaylandSource::new(conn.clone(), queue).insert(event_loop.handle()).expect("event source");
 
     // ---- 1. знімок кожного монітора ----
     let outputs: Vec<wl_output::WlOutput> = app.output_state.outputs().collect();
@@ -242,9 +368,7 @@ fn main() {
         let sess = copy_mgr.create_session(&src, Options::empty(), &qh, SessData(i));
         sessions.push((src, sess));
     }
-    while !app.caps.iter().all(|c| c.done || c.failed) {
-        queue.blocking_dispatch(&mut app).unwrap();
-    }
+    wait(&mut event_loop, &mut app, CAPTURE_TIMEOUT, |a| a.caps.iter().all(|c| c.done || c.failed));
     let mut cap_pool = SlotPool::new(4096, &app.shm).unwrap();
     let mut bufs = vec![];
     let mut frames = vec![];
@@ -252,7 +376,7 @@ fn main() {
         let c = &mut app.caps[i];
         let pref = [wl_shm::Format::Abgr8888, wl_shm::Format::Xbgr8888, wl_shm::Format::Xrgb8888, wl_shm::Format::Argb8888];
         let f = pref.iter().find(|f| c.formats.contains(f)).copied();
-        if c.failed || f.is_none() {
+        if !c.done || c.failed || f.is_none() || c.w == 0 || c.h == 0 {
             c.failed = true;
             bufs.push(None);
             continue;
@@ -266,30 +390,28 @@ fn main() {
         frames.push(frame);
         bufs.push(Some(buf));
     }
-    while !app.caps.iter().all(|c| c.ready || c.failed) {
-        queue.blocking_dispatch(&mut app).unwrap();
-    }
+    let settled = |a: &App| a.caps.iter().all(|c| c.ready || c.failed);
+    wait(&mut event_loop, &mut app, CAPTURE_TIMEOUT, |a| settled(a) || a.caps.iter().any(|c| c.ready));
+    wait(&mut event_loop, &mut app, STRAGGLER_TIMEOUT, settled);
     if timing {
         eprintln!("capture: {:?}", t0.elapsed());
     }
 
     // ---- 2. оверлей на кожен монітор ----
-    let mut max_k: f32 = 1.0;
     for (i, o) in outputs.iter().enumerate() {
         let c = &app.caps[i];
         let Some(buf) = bufs[i].as_mut() else { continue };
         if !c.ready {
             continue;
         }
-        let pm = to_pixmap(buf.canvas(&mut cap_pool).expect("canvas"), c.w, c.h, c.format.unwrap());
+        let pm = to_pixmap(buf.canvas(&mut cap_pool).expect("canvas"), c.w, c.h, c.format.unwrap(), c.transform.unwrap_or(wl_output::Transform::Normal));
         let logical_w = app
             .output_state
             .info(o)
             .and_then(|inf| inf.logical_size.map(|s| s.0))
             .filter(|w| *w > 0)
-            .unwrap_or(c.w as i32);
-        let k = c.w as f32 / logical_w as f32;
-        max_k = max_k.max(k);
+            .unwrap_or(pm.width() as i32);
+        let k = pm.width() as f32 / logical_w as f32;
         let surface = compositor.create_surface(&qh);
         let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("jamshot"), Some(o));
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
@@ -298,8 +420,18 @@ fn main() {
         layer.set_size(0, 0);
         layer.commit();
         let viewport = viewporter.get_viewport(layer.wl_surface(), &qh, Noop);
-        let frame = resvg::tiny_skia::Pixmap::new(c.w, c.h).unwrap();
-        app.outs.push(Out { screen: Screen::new(pm, k), layer, viewport, configured: false, frame, frame_pending: false, dirty: false });
+        let icons = Icons::for_scale(&app.theme, k);
+        app.outs.push(Out {
+            screen: Screen::new(pm, k),
+            layer,
+            viewport,
+            configured: false,
+            icons,
+            bufs: vec![],
+            shown: None,
+            frame_pending: false,
+            dirty: false,
+        });
     }
     for f in frames {
         f.destroy();
@@ -311,28 +443,25 @@ fn main() {
         src.destroy();
     }
     if app.outs.is_empty() {
-        eprintln!("jamshot: не вдалося зняти жоден монітор");
-        std::process::exit(1);
+        fail("не вдалося зняти жоден монітор", "could not capture any monitor");
     }
-    app.icons = Some(Icons::new(&app.theme, (18.0 * max_k).round() as u32));
-    let total: usize = app.outs.iter().map(|o| o.frame.data().len()).sum();
-    app.pool = Some(SlotPool::new(total * 2, &app.shm).unwrap());
+    app.fonts = Some(fonts.join().unwrap_or_else(|_| std::process::exit(1)));
+    let total: usize = app.outs.iter().map(|o| o.screen.orig.data().len()).sum();
+    app.pool = Some(SlotPool::new(total * 2, &app.shm).expect("shm pool"));
     if timing {
         eprintln!("overlay ready: {:?}", t0.elapsed());
     }
 
     // ---- 3. цикл подій ----
-    let mut event_loop: EventLoop<App> = EventLoop::try_new().unwrap();
-    app.loop_handle = Some(event_loop.handle());
-    WaylandSource::new(conn.clone(), queue).insert(event_loop.handle()).unwrap();
+    app.timing = timing;
     while !app.exit {
-        event_loop.dispatch(Duration::from_millis(500), &mut app).unwrap();
+        dispatch(&mut event_loop, &mut app, Duration::from_millis(500));
     }
 
     // ---- 4. прибрати оверлей і віддати результат ----
     let o = app.scene.sel.map(|_| app.scene.sel_out).unwrap_or(app.scene.cursor_out).min(app.outs.len() - 1);
     let img = match app.action {
-        Action::Copy | Action::Save => Some(app.scene.export(&app.outs[o].screen, &app.fonts)),
+        Action::Copy | Action::Save => app.fonts.as_ref().map(|f| app.scene.export(o, &mut app.outs[o].screen, f)),
         _ => None,
     };
     let action = app.action;
@@ -341,42 +470,16 @@ fn main() {
         drop(out.layer);
     }
     let _ = conn.flush();
+    // екран уже вільний: наступний знімок можна робити, не чекаючи на кодування цього
+    drop(instance);
 
     if let Some(img) = img {
         let png = gfx::encode_png(&img);
-        match action {
-            Action::Copy => copy_png(&png),
-            Action::Save => save_png(&png),
-            _ => {}
+        let ok = if action == Action::Copy { output::copy_png(&png) } else { output::save_png(&png) };
+        if !ok {
+            std::process::exit(1);
         }
     }
-}
-
-fn copy_png(png: &[u8]) {
-    match std::process::Command::new("wl-copy").args(["--type", "image/png"]).stdin(std::process::Stdio::piped()).spawn() {
-        Ok(mut ch) => {
-            if let Some(mut si) = ch.stdin.take() {
-                let _ = si.write_all(png);
-            }
-            let _ = ch.wait();
-        }
-        Err(e) => eprintln!("jamshot: wl-copy недоступний: {e}"),
-    }
-}
-
-fn save_png(png: &[u8]) {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let dir = std::path::PathBuf::from(format!("{home}/Pictures/Screenshots"));
-    let _ = std::fs::create_dir_all(&dir);
-    let name = format!("JamShot_{}.png", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"));
-    let path = dir.join(&name);
-    if let Err(e) = std::fs::write(&path, png) {
-        eprintln!("jamshot: не вдалося зберегти: {e}");
-        return;
-    }
-    let _ = std::process::Command::new("notify-send")
-        .args(["-a", "JamShot", "-i", &path.to_string_lossy(), if scene::ukrainian() { "Скріншот збережено" } else { "Screenshot saved" }, &name])
-        .spawn();
 }
 
 impl App {
@@ -391,7 +494,8 @@ impl App {
     }
 
     fn draw(&mut self, i: usize) {
-        let App { outs, scene, theme, icons, fonts, pool, qh, .. } = self;
+        let App { outs, scene, theme, fonts, pool, qh, timing, .. } = self;
+        let (Some(fonts), Some(pool)) = (fonts.as_ref(), pool.as_mut()) else { return };
         let o = &mut outs[i];
         if !o.configured {
             return;
@@ -400,18 +504,49 @@ impl App {
             o.dirty = true;
             return;
         }
-        scene.render(i, &o.screen, theme, icons.as_ref().unwrap(), fonts, &mut o.frame);
-        let (w, h) = (o.frame.width() as i32, o.frame.height() as i32);
-        let pool = pool.as_mut().unwrap();
-        let (buffer, canvas) = pool.create_buffer(w, h, w * 4, wl_shm::Format::Abgr8888).expect("buffer");
-        canvas.copy_from_slice(o.frame.data());
+        // монітор без виділення не змінюється, тож перемальовувати його немає сенсу
+        let has_sel = scene.sel.is_some() && scene.sel_out == i;
+        if !has_sel && o.shown.as_ref().is_some_and(Painted::is_blank) {
+            o.dirty = false;
+            return;
+        }
+        let t = Instant::now();
+        if has_sel {
+            o.screen.bake(scene, fonts);
+        }
+        let (w, h) = (o.screen.orig.width(), o.screen.orig.height());
+        let free = o.bufs.iter().position(|(b, _)| b.canvas(pool).is_some());
+        let (buffer, prev) = match free {
+            Some(n) => {
+                let (b, p) = o.bufs.swap_remove(n);
+                (b, Some(p))
+            }
+            None => match pool.create_buffer(w as i32, h as i32, w as i32 * 4, wl_shm::Format::Abgr8888) {
+                Ok((b, _)) => (b, None),
+                Err(e) => return eprintln!("jamshot: buffer: {e}"),
+            },
+        };
+        let mut frame = PixmapMut::from_bytes(buffer.canvas(pool).expect("free buffer"), w, h).expect("frame size");
+        let next = scene.render(i, &o.screen, theme, &o.icons, fonts, &mut frame, prev.as_ref());
         let surf = o.layer.wl_surface();
-        surf.damage_buffer(0, 0, w, h);
+        match &o.shown {
+            Some(old) => {
+                for r in old.damage(&next) {
+                    surf.damage_buffer(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+                }
+            }
+            None => surf.damage_buffer(0, 0, w as i32, h as i32),
+        }
         surf.frame(qh, FrameCallbackData(surf.clone()));
         buffer.attach_to(surf).expect("attach");
         o.layer.commit();
+        o.bufs.push((buffer, next.clone()));
+        o.shown = Some(next);
         o.frame_pending = true;
         o.dirty = false;
+        if *timing {
+            eprintln!("frame {i}: {:?}", t.elapsed());
+        }
     }
 
     fn apply(&mut self, a: Action) {
@@ -419,8 +554,9 @@ impl App {
             Action::None => {}
             Action::Redraw => self.redraw_all(),
             Action::Copy | Action::Save | Action::Exit => {
-                let k = self.k(self.scene.sel_out);
-                self.scene.commit_text(k);
+                // Enter посеред перетягування завершує його так само, як відпускання кнопки
+                self.scene.release(self.k(self.scene.sel_out));
+                self.scene.commit_text();
                 self.action = a;
                 self.exit = true;
             }
@@ -464,15 +600,13 @@ impl App {
         if self.scene.hover.is_none() {
             return;
         }
-        if let Some(lh) = &self.loop_handle {
-            let _ = lh.insert_source(Timer::from_duration(Duration::from_millis(380)), move |_, _, app: &mut App| {
-                if app.hover_gen == generation && app.scene.hover.is_some() && !app.exit {
-                    app.scene.tooltip = true;
-                    app.redraw_all();
-                }
-                TimeoutAction::Drop
-            });
-        }
+        let _ = self.loop_handle.insert_source(Timer::from_duration(Duration::from_millis(380)), move |_, _, app: &mut App| {
+            if app.hover_gen == generation && app.scene.hover.is_some() && !app.exit {
+                app.scene.tooltip = true;
+                app.redraw_all();
+            }
+            TimeoutAction::Drop
+        });
     }
 }
 
@@ -510,8 +644,13 @@ impl LayerShellHandler for App {
         let (lw, lh) = cfg.new_size;
         if lw > 0 && lh > 0 {
             o.viewport.set_destination(lw as i32, lh as i32);
-            o.screen.k = o.frame.width() as f32 / lw as f32;
+            let k = o.screen.w() / lw as f32;
+            if (k - o.screen.k).abs() > 0.001 {
+                o.icons = Icons::for_scale(&self.theme, k);
+                o.screen.k = k;
+            }
         }
+        o.shown = None;
         o.configured = true;
         o.frame_pending = false;
         self.draw(i);
@@ -525,7 +664,20 @@ impl SeatHandler for App {
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
         if cap == Capability::Keyboard && self.keyboard.is_none() {
-            self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
+            self.keyboard = self
+                .seat_state
+                .get_keyboard_with_repeat(
+                    qh,
+                    &seat,
+                    None,
+                    self.loop_handle.clone(),
+                    Box::new(|app, _, ev| {
+                        if app.scene.text_edit.is_some() {
+                            app.on_key(ev);
+                        }
+                    }),
+                )
+                .ok();
         }
         if cap == Capability::Pointer && self.pointer.is_none() {
             if let Ok(p) = self.seat_state.get_pointer(qh, &seat) {
@@ -553,33 +705,32 @@ impl KeyboardHandler for App {
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, m: Modifiers, _: RawModifiers, _: u32) {
         self.mods = m;
+        self.scene.shift = m.shift;
     }
 }
 
 impl App {
     fn on_key(&mut self, ev: KeyEvent) {
         let ctrl = self.mods.ctrl;
-        let k = self.k(self.scene.sel_out);
         let sym = ev.keysym;
+        let enter = sym == Keysym::Return || sym == Keysym::KP_Enter;
         // набір тексту
-        if self.scene.text_edit.is_some() && !ctrl {
-            if sym == Keysym::Escape {
-                self.scene.text_edit = None;
-            } else if sym == Keysym::Return || sym == Keysym::KP_Enter {
-                if self.mods.shift {
-                    self.scene.text_edit.as_mut().unwrap().1.push('\n');
-                } else {
-                    self.scene.commit_text(k);
+        if !ctrl {
+            let shift = self.mods.shift;
+            if let Some(text) = self.scene.editing() {
+                if sym == Keysym::Escape {
+                    self.scene.text_edit = None;
+                } else if enter && !shift {
+                    self.scene.commit_text();
+                } else if enter {
+                    text.push('\n');
+                } else if sym == Keysym::BackSpace {
+                    text.pop();
+                } else if let Some(s) = ev.utf8.as_deref() {
+                    text.extend(s.chars().filter(|c| !c.is_control()));
                 }
-            } else if sym == Keysym::BackSpace {
-                self.scene.text_edit.as_mut().unwrap().1.pop();
-            } else if let Some(s) = ev.utf8.as_deref() {
-                self.scene.text_edit.as_mut().unwrap().1.extend(s.chars().filter(|c| !c.is_control()));
+                return self.redraw_all();
             }
-            return self.redraw_all();
-        }
-        if ctrl {
-            self.scene.commit_text(k);
         }
         let a = if sym == Keysym::Escape {
             if self.scene.popover {
@@ -588,43 +739,61 @@ impl App {
             } else {
                 Action::Exit
             }
-        } else if sym == Keysym::Return || sym == Keysym::KP_Enter {
+        } else if enter {
             Action::Copy
-        } else if ctrl {
-            match ev.raw_code {
-                KEY_C => Action::Copy,
-                KEY_S => Action::Save,
-                KEY_Z => {
-                    self.scene.undo();
-                    Action::Redraw
-                }
-                _ => Action::None,
-            }
-        } else if self.scene.sel.is_some() {
-            let t = match ev.raw_code {
-                KEY_V => Some(Tool::Move),
-                KEY_P => Some(Tool::Pen),
-                KEY_L => Some(Tool::Line),
-                KEY_A => Some(Tool::Arrow),
-                KEY_R => Some(Tool::Rect),
-                KEY_M => Some(Tool::Marker),
-                KEY_T => Some(Tool::Text),
-                KEY_B => Some(Tool::Pixel),
-                _ => None,
-            };
-            if let Some(t) = t {
-                self.scene.set_tool(t, k);
-                Action::Redraw
-            } else if ev.raw_code == KEY_C {
-                self.scene.popover = !self.scene.popover;
-                Action::Redraw
-            } else {
-                Action::None
-            }
         } else {
-            Action::None
+            match shortcut(sym, ev.raw_code) {
+                Some(c) => self.on_letter(c, ctrl),
+                None => Action::None,
+            }
         };
         self.apply(a);
+        // інший інструмент — інший курсор, навіть якщо мишу не рухали
+        if a == Action::Redraw {
+            if let Some((i, p)) = self.pointer_at {
+                self.update_cursor(i, p);
+            }
+        }
+    }
+
+    fn on_letter(&mut self, c: char, ctrl: bool) -> Action {
+        match (ctrl, c) {
+            (true, 'c') => return Action::Copy,
+            (true, 's') => return Action::Save,
+            _ => {}
+        }
+        // посеред перетягування інструменти й історію не чіпаємо
+        if self.scene.sel.is_none() || !matches!(self.scene.drag, scene::Drag::None) {
+            return Action::None;
+        }
+        let tool = match (ctrl, c) {
+            (true, 'y') => {
+                self.scene.commit_text();
+                self.scene.redo();
+                return Action::Redraw;
+            }
+            (true, 'z') => {
+                self.scene.commit_text();
+                if self.mods.shift { self.scene.redo() } else { self.scene.undo() }
+                return Action::Redraw;
+            }
+            (true, _) => return Action::None,
+            (_, 'c') => {
+                self.scene.popover = !self.scene.popover;
+                return Action::Redraw;
+            }
+            (_, 'v') => Tool::Move,
+            (_, 'p') => Tool::Pen,
+            (_, 'l') => Tool::Line,
+            (_, 'a') => Tool::Arrow,
+            (_, 'r') => Tool::Rect,
+            (_, 'm') => Tool::Marker,
+            (_, 't') => Tool::Text,
+            (_, 'b') => Tool::Pixel,
+            _ => return Action::None,
+        };
+        self.scene.set_tool(tool);
+        Action::Redraw
     }
 }
 
@@ -637,7 +806,14 @@ impl PointerHandler for App {
             let (sw, sh) = (o.screen.w(), o.screen.h());
             let p = (ev.position.0 as f32 * k, ev.position.1 as f32 * k);
             let prev_hover = self.scene.hover;
+            self.pointer_at = Some((i, p));
             let a = match ev.kind {
+                PointerEventKind::Leave { .. } => {
+                    self.pointer_at = None;
+                    let a = self.scene.leave();
+                    self.apply(a);
+                    continue;
+                }
                 PointerEventKind::Enter { serial } => {
                     self.enter_serial = serial;
                     self.cur_shape = None;
@@ -653,10 +829,17 @@ impl PointerHandler for App {
                         Action::Exit
                     }
                 }
-                PointerEventKind::Release { button: 0x110, .. } => self.scene.release(i, p, k),
+                PointerEventKind::Release { button: 0x110, .. } => self.scene.release(k),
                 PointerEventKind::Axis { vertical, .. } => {
-                    let d = if vertical.discrete != 0 { vertical.discrete as f64 } else { vertical.absolute };
-                    if d.abs() > 0.0 { self.scene.scroll(d) } else { Action::None }
+                    let steps = if vertical.value120 != 0 {
+                        vertical.value120 as f64 / 120.0
+                    } else if vertical.discrete != 0 {
+                        vertical.discrete as f64
+                    } else {
+                        // тачпад: приблизно стільки пікселів варті одного клацання колеса
+                        vertical.absolute / 30.0
+                    };
+                    self.scene.scroll(steps)
                 }
                 _ => Action::None,
             };
@@ -692,8 +875,8 @@ fn test_render(input: &str, out_dir: &str) {
     use scene::{Shape, R};
     let theme = theme::Theme::load();
     let fonts = gfx::Fonts::load();
-    let icons = Icons::new(&theme, 18);
-    let scr = Screen::new(gfx::read_png(input), 1.0);
+    let icons = Icons::for_scale(&theme, 1.0);
+    let mut scr = Screen::new(gfx::read_png(input), 1.0);
     let mut s = Scene::new();
     s.sel = Some(R { x0: 560.0, y0: 300.0, x1: 1320.0, y1: 740.0 });
     s.tool = Tool::Arrow;
@@ -710,16 +893,49 @@ fn test_render(input: &str, out_dir: &str) {
         },
     ];
 
-    let mut frame = resvg::tiny_skia::Pixmap::new(scr.orig.width(), scr.orig.height()).unwrap();
-    let t = std::time::Instant::now();
-    s.render(0, &scr, &theme, &icons, &fonts, &mut frame);
+    let mut frame = Pixmap::new(scr.orig.width(), scr.orig.height()).unwrap();
+    let t = Instant::now();
+    scr.bake(&s, &fonts);
+    let first = s.render(0, &scr, &theme, &icons, &fonts, &mut frame.as_mut(), None);
     eprintln!("render: {:?}", t.elapsed());
     std::fs::write(format!("{out_dir}/frame.png"), gfx::encode_png(&frame)).unwrap();
     s.popover = true;
     s.hover = Some(4);
     s.tooltip = true;
-    s.render(0, &scr, &theme, &icons, &fonts, &mut frame);
+    s.render(0, &scr, &theme, &icons, &fonts, &mut frame.as_mut(), Some(&first));
     std::fs::write(format!("{out_dir}/frame_popover.png"), gfx::encode_png(&frame)).unwrap();
-    std::fs::write(format!("{out_dir}/export.png"), gfx::encode_png(&s.export(&scr, &fonts))).unwrap();
+    std::fs::write(format!("{out_dir}/export.png"), gfx::encode_png(&s.export(0, &mut scr, &fonts))).unwrap();
     println!("ok");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_follow_the_layout() {
+        assert_eq!(shortcut(Keysym::z, 21), Some('z')); // QWERTZ: Z стоїть на місці Y
+        assert_eq!(shortcut(Keysym::A, 16), Some('a')); // AZERTY із Shift або Caps Lock
+        assert_eq!(shortcut(Keysym::Cyrillic_ya, 44), Some('z')); // українська розкладка
+        assert_eq!(shortcut(Keysym::semicolon, 44), None); // Dvorak: на місці Z крапка з комою
+        assert_eq!(shortcut(Keysym::Control_L, 29), None);
+    }
+
+    #[test]
+    fn captured_buffer_is_turned_upright() {
+        use wl_output::Transform as T;
+        // буфер 2×1: червоний, синій
+        let raw = [255, 0, 0, 0, 0, 0, 255, 0];
+        let px = |t| {
+            let pm = to_pixmap(&raw, 2, 1, wl_shm::Format::Abgr8888, t);
+            (pm.width(), pm.height(), pm.data()[0] == 255)
+        };
+        assert_eq!(px(T::Normal), (2, 1, true));
+        assert_eq!(px(T::_90), (1, 2, true));
+        assert_eq!(px(T::_180), (2, 1, false));
+        assert_eq!(px(T::_270), (1, 2, false));
+        assert_eq!(px(T::Flipped), (2, 1, false));
+        let bgr = to_pixmap(&raw, 2, 1, wl_shm::Format::Xrgb8888, T::Normal);
+        assert_eq!(bgr.data(), [0, 0, 255, 255, 255, 0, 0, 255]);
+    }
 }

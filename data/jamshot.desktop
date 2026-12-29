@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=JamShot
+GenericName=Screenshot Tool
+GenericName[uk]=Знімки екрана
+Comment=Select a region, annotate it and copy or save
+Comment[uk]=Виділіть ділянку, домалюйте потрібне, скопіюйте або збережіть
+Exec=jamshot
+Icon=jamshot
+Terminal=false
+StartupNotify=false
+Categories=Utility;
+Keywords=screenshot;capture;annotate;скріншот;знімок;екран;

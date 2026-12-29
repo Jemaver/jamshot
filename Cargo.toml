@@ -1,13 +1,15 @@
 [package]
 name = "jamshot"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
+rust-version = "1.86"
 description = "A fast Lightshot-style screenshot tool for the COSMIC desktop (Wayland), written in Rust"
 license = "MIT"
 repository = "https://github.com/Jemaver/jamshot"
 readme = "README.md"
 keywords = ["screenshot", "wayland", "cosmic", "annotation", "lightshot"]
 categories = ["multimedia::images", "gui"]
+exclude = ["/design", "/.github", "/packaging"]
 
 [dependencies]
 ab_glyph = "0.2.32"
@@ -22,3 +24,18 @@ wayland-protocols = { version = "0.32.13", features = ["staging", "client"] }
 lto = true
 codegen-units = 1
 strip = true
+
+[package.metadata.deb]
+maintainer = "Jemaver <https://github.com/Jemaver/jamshot>"
+section = "graphics"
+extended-description = "Press a shortcut, the screen freezes, drag a region, draw on it right where it is, and copy or save. Works with COSMIC and other Wayland compositors that support ext-image-copy-capture and wlr-layer-shell."
+depends = "$auto, wl-clipboard, fontconfig"
+recommends = "libnotify-bin"
+assets = [
+    ["target/release/jamshot", "usr/bin/", "755"],
+    ["data/jamshot.desktop", "usr/share/applications/", "644"],
+    ["data/jamshot.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["README.md", "usr/share/doc/jamshot/", "644"],
+    ["CHANGELOG.md", "usr/share/doc/jamshot/", "644"],
+    ["data/LICENSE-lucide", "usr/share/doc/jamshot/", "644"],
+]

@@ -1,0 +1,33 @@
+# Maintainer: Jemaver <https://github.com/Jemaver/jamshot>
+pkgname=jamshot
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Fast Lightshot-style screenshot tool for the COSMIC desktop (Wayland)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/Jemaver/jamshot'
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'libxkbcommon' 'fontconfig' 'ttf-font' 'wl-clipboard')
+optdepends=('libnotify: desktop notifications' 'ttf-fira-sans: preferred interface font')
+makedepends=('cargo' 'pkgconf')
+options=('!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname-$pkgver"
+  CARGO_TARGET_DIR=target cargo build --release --locked
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  CARGO_TARGET_DIR=target cargo test --release --locked
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/jamshot "$pkgdir/usr/bin/jamshot"
+  install -Dm644 data/jamshot.desktop "$pkgdir/usr/share/applications/jamshot.desktop"
+  install -Dm644 data/jamshot.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/jamshot.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/jamshot/LICENSE"
+  install -Dm644 data/LICENSE-lucide "$pkgdir/usr/share/licenses/jamshot/LICENSE-lucide"
+}

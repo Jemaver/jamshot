@@ -71,12 +71,15 @@ impl Fonts {
                     }
                 }
             }
-            panic!("не знайдено жодного шрифту (fc-match)");
+            crate::output::fail(
+                "не знайдено жодного шрифту. Встановіть fontconfig і будь-який TTF/OTF-шрифт.",
+                "no usable font found. Install fontconfig and any TTF/OTF font.",
+            )
         };
-        Fonts {
-            regular: load(&["Fira Sans:style=Regular", "sans-serif"]),
-            medium: load(&["Fira Sans:style=Medium", "Fira Sans:weight=medium", "sans-serif:bold"]),
-        }
+        std::thread::scope(|s| {
+            let medium = s.spawn(|| load(&["Fira Sans:style=Medium", "Fira Sans:weight=medium", "sans-serif:bold"]));
+            Fonts { regular: load(&["Fira Sans:style=Regular", "sans-serif"]), medium: medium.join().unwrap() }
+        })
     }
 }
 
@@ -165,86 +168,108 @@ pub fn render_icon(i: Icon, size: u32, c: Rgba) -> Pixmap {
         c[0], c[1], c[2], icon_svg(i)
     );
     let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).expect("icon svg");
+    // width/height у SVG уже задають потрібний розмір, додатковий масштаб не потрібен
     let mut pm = Pixmap::new(size, size).unwrap();
-    let s = size as f32 / 24.0;
-    resvg::render(&tree, Transform::from_scale(s, s), &mut pm.as_mut());
+    resvg::render(&tree, Transform::identity(), &mut pm.as_mut());
     pm
 }
 
 // ---------- обробка зображень ----------
 
+/// Скільки потоків варто брати для повноекранних проходів.
+pub fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)
+}
+
+/// Ділить буфер на горизонтальні смуги й обробляє їх паралельно: `f(перший рядок, смуга)`.
+pub fn par_rows<T: Send>(data: &mut [T], row: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let rows = data.len() / row;
+    let step = rows.div_ceil(threads()).max(1);
+    std::thread::scope(|s| {
+        for (i, chunk) in data.chunks_mut(step * row).enumerate() {
+            let f = &f;
+            s.spawn(move || f(i * step, chunk));
+        }
+    });
+}
+
+/// Один прохід «коробкового» розмиття вздовж рядків ковзною сумою.
+fn box_rows(src: &[[u16; 3]], dst: &mut [[u16; 3]], w: usize, h: usize, r: usize) {
+    let n = (2 * r + 1) as u32;
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        let at = |i: isize| row[i.clamp(0, w as isize - 1) as usize];
+        let mut acc = [0u32; 3];
+        for d in -(r as isize)..=r as isize {
+            let p = at(d);
+            for c in 0..3 {
+                acc[c] += p[c] as u32;
+            }
+        }
+        for x in 0..w {
+            // транспонуємо одразу: другий прохід знову піде вздовж рядків
+            dst[x * h + y] = [(acc[0] / n) as u16, (acc[1] / n) as u16, (acc[2] / n) as u16];
+            let (add, sub) = (at((x + r + 1) as isize), at(x as isize - r as isize));
+            for c in 0..3 {
+                acc[c] = acc[c] + add[c] as u32 - sub[c] as u32;
+            }
+        }
+    }
+}
+
 /// Зменшити в `f` разів і розмити — основа «матового скла».
 pub fn blur_small(src: &Pixmap, f: u32) -> Pixmap {
-    let (sw, sh) = (src.width(), src.height());
+    let (sw, sh) = (src.width() as usize, src.height() as usize);
+    let f = f as usize;
     let (w, h) = ((sw / f).max(1), (sh / f).max(1));
     let s = src.data();
-    let mut buf = vec![[0f32; 3]; (w * h) as usize];
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = [0f32; 3];
-            let mut n = 0.0;
-            for yy in (y * f)..((y + 1) * f).min(sh) {
-                for xx in (x * f)..((x + 1) * f).min(sw) {
-                    let i = ((yy * sw + xx) * 4) as usize;
-                    acc[0] += s[i] as f32;
-                    acc[1] += s[i + 1] as f32;
-                    acc[2] += s[i + 2] as f32;
-                    n += 1.0;
+    // 8 біт кольору + 8 біт дробу, щоб повторні ділення не темнили картинку
+    let mut buf = vec![[0u16; 3]; w * h];
+    par_rows(&mut buf, w, |y0, rows| {
+        for (dy, row) in rows.chunks_exact_mut(w).enumerate() {
+            let y = y0 + dy;
+            for (x, out) in row.iter_mut().enumerate() {
+                let (xa, xb) = (x * f, ((x + 1) * f).min(sw));
+                let mut acc = [0u32; 3];
+                let mut n = 0u32;
+                for yy in (y * f)..((y + 1) * f).min(sh) {
+                    for px in s[(yy * sw + xa) * 4..(yy * sw + xb) * 4].chunks_exact(4) {
+                        acc[0] += px[0] as u32;
+                        acc[1] += px[1] as u32;
+                        acc[2] += px[2] as u32;
+                    }
+                    n += (xb - xa) as u32;
                 }
+                *out = acc.map(|v| (v * 256 / n.max(1)) as u16);
             }
-            buf[(y * w + x) as usize] = [acc[0] / n, acc[1] / n, acc[2] / n];
         }
-    }
-    let r = 3i32;
+    });
+    let mut tmp = buf.clone();
     for _ in 0..3 {
-        let mut tmp = buf.clone();
-        for y in 0..h as i32 {
-            for x in 0..w as i32 {
-                let mut a = [0f32; 3];
-                for d in -r..=r {
-                    let xx = (x + d).clamp(0, w as i32 - 1);
-                    let p = buf[(y * w as i32 + xx) as usize];
-                    a[0] += p[0];
-                    a[1] += p[1];
-                    a[2] += p[2];
-                }
-                let n = (2 * r + 1) as f32;
-                tmp[(y * w as i32 + x) as usize] = [a[0] / n, a[1] / n, a[2] / n];
-            }
-        }
-        for y in 0..h as i32 {
-            for x in 0..w as i32 {
-                let mut a = [0f32; 3];
-                for d in -r..=r {
-                    let yy = (y + d).clamp(0, h as i32 - 1);
-                    let p = tmp[(yy * w as i32 + x) as usize];
-                    a[0] += p[0];
-                    a[1] += p[1];
-                    a[2] += p[2];
-                }
-                let n = (2 * r + 1) as f32;
-                buf[(y * w as i32 + x) as usize] = [a[0] / n, a[1] / n, a[2] / n];
-            }
-        }
+        box_rows(&buf, &mut tmp, w, h, 3);
+        box_rows(&tmp, &mut buf, h, w, 3);
     }
-    let mut out = Pixmap::new(w, h).unwrap();
-    for (i, px) in out.data_mut().chunks_exact_mut(4).enumerate() {
-        let p = buf[i];
-        px[0] = p[0] as u8;
-        px[1] = p[1] as u8;
-        px[2] = p[2] as u8;
-        px[3] = 255;
+    let mut out = Pixmap::new(w as u32, h as u32).unwrap();
+    for (px, p) in out.data_mut().chunks_exact_mut(4).zip(&buf) {
+        px.copy_from_slice(&[(p[0] >> 8) as u8, (p[1] >> 8) as u8, (p[2] >> 8) as u8, 255]);
     }
     out
 }
 
-pub fn dim(src: &Pixmap, k: f32) -> Pixmap {
-    let mut out = src.clone();
-    for px in out.data_mut().chunks_exact_mut(4) {
-        px[0] = (px[0] as f32 * k) as u8;
-        px[1] = (px[1] as f32 * k) as u8;
-        px[2] = (px[2] as f32 * k) as u8;
-    }
+/// Затемнена копія: 60 % яскравості.
+pub fn dim(src: &Pixmap) -> Pixmap {
+    let mut out = Pixmap::new(src.width(), src.height()).unwrap();
+    let row = src.width() as usize * 4;
+    let s = src.data();
+    par_rows(out.data_mut(), row, |y, rows| {
+        let from = &s[y * row..][..rows.len()];
+        for (d, s) in rows.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+            d[0] = ((s[0] as u16 * 154) >> 8) as u8;
+            d[1] = ((s[1] as u16 * 154) >> 8) as u8;
+            d[2] = ((s[2] as u16 * 154) >> 8) as u8;
+            d[3] = 255;
+        }
+    });
     out
 }
 
@@ -266,15 +291,19 @@ pub fn read_png(path: &str) -> Pixmap {
     pm
 }
 
+/// PNG без альфа-каналу: знімок завжди непрозорий, а файл виходить меншим.
 pub fn encode_png(pm: &Pixmap) -> Vec<u8> {
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, pm.width(), pm.height());
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fast);
-        let mut w = enc.write_header().unwrap();
-        w.write_image_data(pm.data()).unwrap();
+    let mut rgb = Vec::with_capacity(pm.data().len() / 4 * 3);
+    for px in pm.data().chunks_exact(4) {
+        rgb.extend_from_slice(&px[..3]);
     }
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, pm.width(), pm.height());
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    let mut w = enc.write_header().unwrap();
+    w.write_image_data(&rgb).unwrap();
+    w.finish().unwrap();
     out
 }
