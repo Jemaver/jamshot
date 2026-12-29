@@ -7,7 +7,7 @@
 - Redo with `Ctrl+Shift+Z` or `Ctrl+Y`
 - `Shift` snaps lines and arrows to 45° and keeps rectangles square
 - `--help` and `--version`
-- A `.deb` package, a desktop entry and an app icon
+- A `.deb` package, a `PKGBUILD` for Arch-based systems, a desktop entry and an app icon
 
 ### Fixed
 

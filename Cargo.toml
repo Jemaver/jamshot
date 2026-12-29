@@ -9,7 +9,7 @@ repository = "https://github.com/Jemaver/jamshot"
 readme = "README.md"
 keywords = ["screenshot", "wayland", "cosmic", "annotation", "lightshot"]
 categories = ["multimedia::images", "gui"]
-exclude = ["/design", "/.github"]
+exclude = ["/design", "/.github", "/packaging"]
 
 [dependencies]
 ab_glyph = "0.2.32"

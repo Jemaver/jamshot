@@ -51,6 +51,14 @@ Download the `.deb` from [Releases](https://github.com/Jemaver/jamshot/releases)
 sudo apt install ./jamshot_*_amd64.deb
 ```
 
+### CachyOS, Arch Linux
+
+```bash
+git clone https://github.com/Jemaver/jamshot
+cd jamshot/packaging/arch
+makepkg -si
+```
+
 ### Other distributions
 
 Install `wl-clipboard` (copying), `fontconfig` (finding a font) and `libnotify` (notifications), then take the
