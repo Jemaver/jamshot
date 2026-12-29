@@ -16,13 +16,12 @@ fn num_after(s: &str, key: &str) -> Option<f32> {
 
 impl Theme {
     pub fn load() -> Theme {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let base = format!("{home}/.config/cosmic");
-        let dark = std::fs::read_to_string(format!("{base}/com.system76.CosmicTheme.Mode/v1/is_dark"))
+        let base = crate::output::config_dir().join("cosmic");
+        let dark = std::fs::read_to_string(base.join("com.system76.CosmicTheme.Mode/v1/is_dark"))
             .map(|s| s.trim() != "false")
             .unwrap_or(true);
         let dir = if dark { "Dark" } else { "Light" };
-        let accent = std::fs::read_to_string(format!("{base}/com.system76.CosmicTheme.{dir}/v1/accent"))
+        let accent = std::fs::read_to_string(base.join(format!("com.system76.CosmicTheme.{dir}/v1/accent")))
             .ok()
             .and_then(|s| {
                 let b = &s[s.find("base:")?..];
